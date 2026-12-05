@@ -1,0 +1,104 @@
+---
+- name: Deploy DevOps Final
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    deploy_dir: /opt/devops-final
+    app_image: ghcr.io/vonofficial/devops-final:latest
+    docker_repo: "https://download.docker.com/linux/{{ ansible_facts.distribution | lower }}"
+
+  tasks:
+    - name: Check Docker
+      ansible.builtin.command: docker --version
+      register: docker_cli
+      changed_when: false
+      failed_when: false
+
+    - name: Check Docker Compose
+      ansible.builtin.command: docker compose version
+      register: docker_compose_cli
+      changed_when: false
+      failed_when: false
+
+    - name: Install missing Docker components
+      when: docker_cli.rc != 0 or docker_compose_cli.rc != 0
+      block:
+        - name: Check supported distribution
+          ansible.builtin.assert:
+            that: ansible_facts.distribution in ['Ubuntu', 'Debian']
+            fail_msg: Install Docker and Docker Compose before running this playbook.
+
+        - name: Install CA certificates
+          ansible.builtin.apt:
+            name: ca-certificates
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Create keyring directory
+          ansible.builtin.file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: "0755"
+
+        - name: Download Docker signing key
+          ansible.builtin.get_url:
+            url: "{{ docker_repo }}/gpg"
+            dest: /etc/apt/keyrings/docker.asc
+            mode: "0644"
+
+        - name: Add Docker repository
+          ansible.builtin.copy:
+            dest: /etc/apt/sources.list.d/docker.sources
+            mode: "0644"
+            content: |
+              Types: deb
+              URIs: {{ docker_repo }}
+              Suites: {{ ansible_facts.distribution_release }}
+              Components: stable
+              Signed-By: /etc/apt/keyrings/docker.asc
+
+        - name: Install Docker Engine and Compose
+          ansible.builtin.apt:
+            name: [docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin]
+            update_cache: true
+          when: docker_cli.rc != 0
+
+        - name: Install Compose for existing Docker
+          ansible.builtin.apt:
+            name: docker-compose-plugin
+            update_cache: true
+          when: docker_cli.rc == 0
+
+    - name: Create deployment directory
+      ansible.builtin.file:
+        path: "{{ deploy_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy Compose file
+      ansible.builtin.copy:
+        src: docker-compose.yml
+        dest: "{{ deploy_dir }}/docker-compose.yml"
+        mode: "0644"
+
+    - name: Copy monitoring configuration
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ deploy_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - prometheus.yml
+        - grafana-datasource.yml
+      register: monitoring_config
+
+    - name: Start Compose stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ deploy_dir }}"
+        state: present
+        build: never
+        pull: missing
+        recreate: "{{ 'always' if monitoring_config.changed else 'auto' }}"
+        wait: true
+      environment:
+        APP_IMAGE: "{{ app_image }}"
